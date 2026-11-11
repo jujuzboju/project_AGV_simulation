@@ -2,15 +2,12 @@ import networkx as nx
 import asyncio
 import math
 import uvicorn
-<<<<<<< HEAD
 import random
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 #from asyncio import graph
-=======
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
->>>>>>> 7b946156783e4e1dc0f3ae7b432bdc32179dd40a
 
 app = FastAPI()
 @app.get("/")
@@ -115,7 +112,6 @@ async def getGraph():
     ]
     return {"nodes": nodes, "edges": edges}
 
-<<<<<<< HEAD
 print(G.nodes(data=True))
 print(G.edges(data=True))
 
@@ -141,8 +137,6 @@ class Task:
         self.targetNode = targetNode
         self.assignedAGV = assignedAGV
 
-=======
->>>>>>> 7b946156783e4e1dc0f3ae7b432bdc32179dd40a
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
 
