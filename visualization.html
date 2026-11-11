@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>AGV Visualization</title>
+    <style>
+        canvas {
+            background-color: #f8f9fa; 
+        }
+    </style>
+</head>
+<body>
+    <h2>AGV Simulation Live</h2>
+
+    <!-- rysowanie mapy hali i wózków AGV -->
+    <canvas id="agvCanvas" width="1100" height="750" style="border:1px solid #000000;"></canvas>
+    <div style = "margin-top: 15px;"></div>
+
+    
+    <script>
+
+        //konfiguracja canvas
+        const canvas = document.getElementById('agvCanvas');
+        const ctx = canvas.getContext('2d');
+        //przeliczanik jednostek grafu w python na piksele 
+        const SCALE = 20; 
+        const OFFSET_X = 80;
+        const OFFSET_Y = 70;
+        //aktualne stany agv
+        const agvs = {};
+        //dane z grafu pobierane z endpoint api graph w fastapi
+        let graphNodes = [];
+        let graphEdges = [];
+        const nodeById = {};
+        //uchwyt na aktywne polaczenia websocket tworzone w initGraphandSocket
+        let ws = null;
+        //rysowani egroty strzalki zeby wskazac kierunek drogi
+        function drawArrowHead(fromX, fromY, toX, toY){
+            const angle = Math.atan2(toY-fromY, toX - fromX);
+            const headLen = 12; //dlugosc gortu w pikselach
+
+            ctx.beginPath();
+            ctx.moveTo(toX,toY);
+            ctx.lineTo(
+                toX - headLen *Math.cos(angle - Math.PI/6),
+                toY - headLen *Math.sin(angle - Math.PI/6)
+            );
+            ctx.lineTo(
+                toX - headLen * Math.cos(angle + Math.PI / 6),
+                toY - headLen * Math.sin(angle + Math.PI / 6)
+            );
+            ctx.closePath();
+            ctx.fillStyle = "#2c3e50";
+            ctx.fill();
+        }
+
+        //droga dwukierunkowa jako dwie równoległe linie przesunięte o wektor normalny
+        function drawBidirectionalRoad(x1, y1, x2, y2) {
+            const p1x = x1 * SCALE + OFFSET_X;
+            const p1y = y1 * SCALE + OFFSET_Y;
+            const p2x = x2 * SCALE + OFFSET_X;
+            const p2y = y2 * SCALE + OFFSET_Y;
+
+            const dx = p2x - p1x;
+            const dy = p2y - p1y;
+            const len = Math.hypot(dx, dy);
+            if (len === 0) return;
+
+            //Wektor prostopadły (normalny) o długości 5 px rozsuwający dwie linie drogi
+            const offset = 5;
+            const nx = (-dy / len) * offset;
+            const ny = (dx / len) * offset;
+            
+            //cofiniecie grotu strzalki przed wezel
+            const tipInset = 14;
+            const ux = dx / len;
+            const uy = dy / len;
+
+            ctx.strokeStyle = "#b5b5b5";
+            ctx.lineWidth = 2;
+
+            //Kierunek 1: (p1 + n) -> (p2 + n)
+            const a1x = p1x + nx, a1y = p1y + ny;
+            const a2x = p2x + nx, a2y = p2y + ny;
+            ctx.beginPath();
+            ctx.moveTo(a1x, a1y);
+            ctx.lineTo(a2x, a2y);
+            ctx.stroke();
+            drawArrowHead(a1x, a1y, a2x - ux * tipInset, a2y - uy * tipInset);
+
+            //Kierunek 2: (p2 - n) -> (p1 - n)
+            const b1x = p2x - nx, b1y = p2y - ny;
+            const b2x = p1x - nx, b2y = p1y - ny;
+            ctx.beginPath();
+            ctx.moveTo(b1x, b1y);
+            ctx.lineTo(b2x, b2y);
+            ctx.stroke();
+            drawArrowHead(b1x, b1y, b2x + ux * tipInset, b2y + uy * tipInset);
+        }
+
+        //rysowanie mapy na podstawie danych z python
+        function drawMap() {
+            //czyszczenie ekranu przed każdą klatką animacji
+            ctx.clearRect(0, 0, canvas.width, canvas.height); 
+            
+            // Krawędzie z grafu G
+            graphEdges.forEach(edge => {
+                const a = nodeById[edge.from];
+                const b = nodeById[edge.to];
+                if (!a || !b) return;
+                drawBidirectionalRoad(a.x, a.y, b.x, b.y);
+            });
+
+            // Kolory ról z 30% przezroczystością (alpha = 0.3)
+            const roleFillColors = {
+                output_slot: "rgba(211, 47, 47, 0.3)",       // czerwony 30%
+                parking: "rgba(2, 136, 209, 0.3)",           // niebieski 30%
+                charger: "rgba(46, 125, 50, 0.3)",           // zielony 30%
+                logistics_center: "rgba(106, 27, 154, 0.3)", // fioletowy 30%
+                junction: "rgba(69, 90, 100, 0.3)"           // szary 30%
+            };
+
+            const roleStrokeColors = {
+                output_slot: "rgba(211, 47, 47, 0.75)",
+                parking: "rgba(2, 136, 209, 0.75)",
+                charger: "rgba(46, 125, 50, 0.75)",
+                logistics_center: "rgba(106, 27, 154, 0.75)",
+                junction: "rgba(69, 90, 100, 0.75)"
+            };
+
+            // Węzły z grafu G
+            graphNodes.forEach(node => {
+                const px = node.x * SCALE + OFFSET_X;
+                const py = node.y * SCALE + OFFSET_Y;
+
+                if (node.role === "parking") {
+                    // Prostokąt parkingu mieszczący 2 miejsca obok siebie
+                    const rectW = 54;
+                    const rectH = 28;
+                    const left = px - rectW / 2;
+                    const top = py - rectH / 2;
+
+                    ctx.beginPath();
+                    ctx.rect(left, top, rectW, rectH);
+                    ctx.fillStyle = roleFillColors.parking;
+                    ctx.fill();
+                    ctx.lineWidth = 1.5;
+                    ctx.strokeStyle = roleStrokeColors.parking;
+                    ctx.stroke();
+
+                    // Przerywana linia dzieląca parking na 2 stanowiska (lewe i prawe)
+                    ctx.save();
+                    ctx.setLineDash([3, 3]);
+                    ctx.beginPath();
+                    ctx.moveTo(px, top + 3);
+                    ctx.lineTo(px, top + rectH - 3);
+                    ctx.strokeStyle = "rgba(2, 136, 209, 0.5)";
+                    ctx.stroke();
+                    ctx.restore();
+
+                    // Etykieta nad prostokątem
+                    ctx.fillStyle = "#111111";
+                    ctx.font = "bold 12px Arial";
+                    ctx.textAlign = "center";
+                    ctx.fillText(node.id, px, top - 6);
+                    return; // przechodzimy do kolejnego węzła
+                }
+
+                const radius = node.role === "junction" ? 10 : 14;
+
+                ctx.beginPath();
+                ctx.arc(px, py, radius, 0, 2 * Math.PI);
+                ctx.fillStyle = roleFillColors[node.role] || "rgba(44, 62, 80, 0.3)";
+                ctx.fill();
+                ctx.lineWidth = 1.5;
+                ctx.strokeStyle = roleStrokeColors[node.role] || "rgba(44, 62, 80, 0.75)";
+                ctx.stroke();
+
+                // Napis wyśrodkowany dokładnie NAD węzłem
+                ctx.fillStyle = "#111111";
+                ctx.font = "bold 12px Arial";
+                ctx.textAlign = "center";
+                ctx.fillText(node.id, px, py - radius - 6);
+            });
+        }
+    </script>
+</body>
+</html>
