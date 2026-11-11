@@ -1,10 +1,18 @@
 import networkx as nx
+import asyncio
 import math
 import uvicorn
-from fastapi import FastAPI
+import random
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+#from asyncio import graph
 
 app = FastAPI()
+@app.get("/")
+async def get_index():
+    return FileResponse("visualization.html")
 
+print ("Hello world")
 G = nx.Graph()
 
 # 1. Lista węzłów: (nazwa, x, y, rola)
@@ -102,6 +110,32 @@ async def getGraph():
     ]
     return {"nodes": nodes, "edges": edges}
 
+print(G.nodes(data=True))
+print(G.edges(data=True))
+
+class AGV:
+    def __init__(self, agvID, currentNode, G, status="idle", battery=None):
+        self.agvID = agvID
+        self.currentNode = currentNode
+        self.nextNode = None
+        self.x = G.nodes[currentNode]['x']
+        self.y = G.nodes[currentNode]['y']
+        self.status = status
+        self.path = []
+        self.battery = battery if battery is not None else random.randint(45,100)
+        self.activeTask = None
+        self.currentTarget = None
+        self.isVacating = False
+    def print_info(self):
+        print(f"AGV: {self.agvID} is located in node: {self.currentNode}, coordinates: ({self.x:.1f}, {self.y:.1f}). AGV status: {self.status}. AGV battery: {self.battery})")
+class Task:
+    def __init__(self, taskID, startNode, targetNode, assignedAGV = "AUTO"):
+        self.taskID = taskID
+        self.startNode = startNode
+        self.targetNode = targetNode
+        self.assignedAGV = assignedAGV
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
+
+ 
