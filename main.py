@@ -6,8 +6,6 @@ import random
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 #from asyncio import graph
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
 
 app = FastAPI()
 @app.get("/")
@@ -136,6 +134,66 @@ class Task:
         self.startNode = startNode
         self.targetNode = targetNode
         self.assignedAGV = assignedAGV
+
+def calculateDistance(x,y,targetX, targetY, velocity):
+    dx = targetX -x 
+    dy = targetY - y
+    distance = math.sqrt((targetX - x)**2 + (targetY - y)**2)
+    if distance <= velocity:
+        return targetX, targetY
+    else:
+        newX = x + (dx/distance)*velocity
+        newY = y + (dy/distance)*velocity
+        return newX, newY
+
+SAFE_GAP = 5.0  #minimalny odstęp w jednostkach grafu przed slotem/centrum lub za innym AGV
+JUNCTION_GAP = 3.5  #odległość od środka skrzyżowania, na której wózek zatrzymuje się przed wjazdem
+
+def canStepForward(agv, u, v, targetX, targetY, graph, lockedNodes, activeEdges, fleet):
+    distToV = math.hypot(targetX - agv.x, targetY - agv.y)
+    v_role = graph.nodes[v].get("role")
+
+    #jeśli AGV zbliza się do slotu lub centrum, a środek węzła v jest zajęty przez inny AGV:
+    #zatrzymujemy się w kolejce dokładnie SAFE_GAP przed punktem v!
+    if v_role in ("output_slot", "logistics_center"):
+        occupantsV = [a_id for a_id in lockedNodes.get(v, []) if a_id != agv.agvID]
+        if occupantsV and distToV <= SAFE_GAP:
+            return False
+
+    #skrzyżowanie (junction): maksymalnie 2 AGV na skrzyżowaniu + zasada prawej ręki przy granicy JUNCTION_GAP
+    elif v_role == "junction":
+        alreadyInside = agv.agvID in lockedNodes.get(v, [])
+        if not alreadyInside and distToV <= JUNCTION_GAP:
+            occupantsV = [a_id for a_id in lockedNodes.get(v, []) if a_id != agv.agvID]
+            if len(occupantsV) >= 2:
+                return False
+            if hasVehicleOnRight(agv, u, v, graph, activeEdges, fleet):
+                return False
+
+    #jeśli na tej samej krawędzi (u, v) przed nami jedzie inny AGV w tym samym kierunku,
+    #zachowujemy odstęp co najmniej SAFE_GAP między wózkami:
+    if fleet:
+        for other in fleet:
+            if other.agvID == agv.agvID:
+                continue
+            if other.agvID in activeEdges.get((u, v), []):
+                otherDistToV = math.hypot(targetX - other.x, targetY - other.y)
+                # Sprawdzamy, czy 'other' jest bliżej celu v niż nasz wózek
+                if otherDistToV < distToV:
+                    gapBetween = math.hypot(other.x - agv.x, other.y - agv.y)
+                    if gapBetween <= SAFE_GAP:
+                        return False
+
+    return True
+    
+def getNodeCapacity(graph, nodeID):
+    role = graph.nodes[nodeID].get("role", "junction")
+    if(role == "charger"):
+        return 10
+    elif role in ("output_slot", "logistics_center"):
+        return 1
+    else:
+        return 2 # parkings juntcions
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
