@@ -186,6 +186,171 @@ def canStepForward(agv, u, v, targetX, targetY, graph, lockedNodes, activeEdges,
 
     return True
     
+async def moveAGV(agv, targetNode, velocity, graph, websocket, lockedNodes, activeEdges, fleet = None, reservedParkings = None):
+    while agv.currentNode != targetNode:
+        #wezly zajete przez inne wozki ponad limit pojemnosci
+        blocked = [
+            node for node, owner in lockedNodes.items()
+            if node not in (agv.currentNode, targetNode)
+            and agv.agvID not in owner
+            and len(owner) >= getNodeCapacity(graph, node)
+        ]
+        availableNodes = [n for n in graph.nodes if n not in blocked or n== agv.currentNode or n== targetNode]
+        tempGraph = graph.subgraph(availableNodes)
+        try:
+            path = nx.shortest_path(tempGraph, agv.currentNode, targetNode, weight='weight')
+            nextNode = path[1]
+            print(f"AGV: {agv.agvID} is moving from {agv.currentNode} to {targetNode} via path: {path}")
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            print(f"AGV: {agv.agvID} is waiting to move on")
+            await asyncio.sleep(0.05)
+            continue
+        u = agv.currentNode
+        v = nextNode
+        u_role = graph.nodes[u].get("role")
+        v_role = graph.nodes[v].get("role")
+
+        #wezly z dynamiczna kolejka przez wjazdem
+        isDynamicZone = v_role in ("output_slot", "logistics_center", "junction")
+
+        #jeśli celem jest parking i właśnie się zapełnił -> przełącz na inny wolny parking
+        if not isDynamicZone:
+            while True:
+                nodeFull = (
+                    agv.agvID not in lockedNodes.get(v, [])
+                    and len(lockedNodes.get(v, [])) >= getNodeCapacity(graph, v)
+                )
+                if not nodeFull:
+                    break
+
+                if v == targetNode and v_role == "parking" and reservedParkings is not None:
+                    new_parking = getNearestFreeParking(agv, graph, lockedNodes, reservedParkings)
+                    if new_parking and new_parking != targetNode:
+                        print(f"AGV: {agv.agvID} switching from full {targetNode} to {new_parking}")
+                        targetNode = new_parking
+                        break
+                print(f"AGV: {agv.agvID} waiting before node {v} (occupied)")
+                await asyncio.sleep(0.05)
+
+            if targetNode != v and v == targetNode:
+                continue
+
+            nodeOccupants = lockedNodes.setdefault(nextNode, [])
+            if agv.agvID not in nodeOccupants:
+                nodeOccupants.append(agv.agvID)
+
+        edgeOccupants = activeEdges.setdefault((u, v), [])
+        if agv.agvID not in edgeOccupants:
+            edgeOccupants.append(agv.agvID)
+
+        agv.nextNode = nextNode
+        u_X, u_Y = graph.nodes[u]["x"], graph.nodes[u]["y"]
+        targetX = graph.nodes[nextNode]["x"]
+        targetY = graph.nodes[nextNode]["y"]
+
+        #pętla płynnego ruchu z kontrolą odstępu SAFE_GAP = 5.0
+        while (agv.x, agv.y) != (targetX, targetY):
+            if not canStepForward(agv, u, v, targetX, targetY, graph, lockedNodes, activeEdges, fleet):
+                await asyncio.sleep(0.05)
+                continue
+
+            agv.x, agv.y = calculateDistance(agv.x, agv.y, targetX, targetY, velocity)
+
+            #jeśli agv wyjechał z centrum i oddalił się o 1.5 jednostki od środka węxła to zwalniamy węxeł v
+            if u_role in ("output_slot", "logistics_center", "junction"):
+                distFromU = math.hypot(agv.x - u_X, agv.y - u_Y)
+                if distFromU >= 1.5 and u in lockedNodes and agv.agvID in lockedNodes[u]:
+                    lockedNodes[u].remove(agv.agvID)
+                    if not lockedNodes[u]:
+                        lockedNodes.pop(u, None)
+
+            #po przekroczeniu progu SAFE_GAP wózek zajmuje środek węzła v i blokuje go dla innych wózków
+            if isDynamicZone:
+                entryRadius = SAFE_GAP if v_role in ("output_slot", "logistics_center") else JUNCTION_GAP
+                distAfterStep = math.hypot(targetX - agv.x, targetY - agv.y)
+                if distAfterStep < entryRadius:
+                    nodeOccupants = lockedNodes.setdefault(nextNode, [])
+                    if agv.agvID not in nodeOccupants:
+                        nodeOccupants.append(agv.agvID)
+
+
+            sent = await safeSendJson(websocket, {
+                "AGV": agv.agvID,
+                "CurrentNode": agv.currentNode,
+                "NextNode": nextNode,
+                "Coordinates": (agv.x, agv.y),
+                "Status": agv.status,
+                "Battery": agv.battery
+            })
+            if not sent:
+                return
+            await asyncio.sleep(0.05)
+
+        agv.print_info()
+
+        # #oczeikwanie na wolne miejsca w nextNode oraz na brak ruchu w przeciwną stroę
+        # while True:
+        #     nodeFull = (
+        #         not isDynamicZone
+        #         and agv.agvID not in lockedNodes.get(v, [])
+        #         and len(lockedNodes.get(v, [])) >= getNodeCapacity(graph, v)
+        #     )
+        #     yieldRight = hasVehicleOnRight(agv, u, v, graph, activeEdges, fleet)
+
+        #     if not nodeFull and not yieldRight:
+        #         break
+
+        #     if nodeFull:
+        #         if v == targetNode and v_role == "parking" and reservedParkings is not None:
+        #             new_parking = getNearestFreeParking(agv, graph, lockedNodes, reservedParkings)
+        #             if new_parking and new_parking != targetNode:
+        #                 print(f"AGV: {agv.agvID} switching from full {targetNode} to {new_parking}")
+        #                 targetNode = new_parking
+        #                 break
+        #         print(f"AGV: {agv.agvID} waiting before node {v} (occupied)")
+        #     elif yieldRight:
+        #         print(f"AGV: {agv.agvID} yielding to the right at junction {v}")
+
+        #     await asyncio.sleep(0.05)
+
+        #     # Jeśli w trakcie czekania zmienił się cel (np. na inny parking), przeliczamy ścieżkę od nowa
+        # if targetNode != v and nextNode != path[1]:
+        #     continue
+
+        # # Rejestrujemy wózek na krawędzi (u, v); jeśli to nie jest slot/centrum, od razu rezerwujemy węzeł v
+        # if not isDynamicZone:
+        #     nodeOccupants = lockedNodes.setdefault(nextNode, [])
+        #     if agv.agvID not in nodeOccupants:
+        #         nodeOccupants.append(agv.agvID)
+
+        # edgeOccupants = activeEdges.setdefault((u, v), [])
+        # if agv.agvID not in edgeOccupants:
+        #     edgeOccupants.append(agv.agvID)
+
+        # agv.nextNode = nextNode
+        # targetX = graph.nodes[nextNode]["x"]
+        # targetY = graph.nodes[nextNode]["y"]
+
+        # uRole = graph.nodes[u].get("role")
+        # u_X, u_Y = graph.nodes[u]["x"], graph.nodes[u]["y"]     
+
+        
+
+        # Zwolnienie kierunku (u, v) i węzła u
+        if (u, v) in activeEdges and agv.agvID in activeEdges[(u, v)]:
+            activeEdges[(u, v)].remove(agv.agvID)
+            if not activeEdges[(u, v)]:
+                activeEdges.pop((u, v), None)
+
+        if u in lockedNodes and agv.agvID in lockedNodes[u]:
+            lockedNodes[u].remove(agv.agvID)
+            if not lockedNodes[u]:
+                lockedNodes.pop(u, None)
+
+        agv.currentNode = v
+        agv.nextNode = None
+        print(f"AGV: {agv.agvID} has reached node: {v}")
+
 def getNodeCapacity(graph, nodeID):
     role = graph.nodes[nodeID].get("role", "junction")
     if(role == "charger"):
@@ -194,6 +359,13 @@ def getNodeCapacity(graph, nodeID):
         return 1
     else:
         return 2 # parkings juntcions
+
+async def safeSendJson(websocket: WebSocket, payload: dict)->bool:
+    try:
+        await websocket.send_json(payload)
+        return True
+    except (WebSocketDisconnect, RuntimeError):
+        return False
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
