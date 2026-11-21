@@ -146,6 +146,42 @@ def calculateDistance(x,y,targetX, targetY, velocity):
         newY = y + (dy/distance)*velocity
         return newX, newY
 
+JUNCTION_APPROACH_DIST = 4.0  # jak blisko skrzyżowania musi być pojazd z prawej, żeby wymusić ustąpienie
+def hasVehicleOnRight(agv, u, v, graph, activeEdges, fleet):
+    #zasada prawej ręki dotyczy tylko wjazdu na skrzyżowanie
+    if graph.nodes[v].get("role") != "junction" or not fleet:
+        return False
+
+    vx, vy = graph.nodes[v]["x"], graph.nodes[v]["y"]
+    #wektor kierunku wózka (z u do v)
+    dx = graph.nodes[v]["x"] - graph.nodes[u]["x"]
+    dy = graph.nodes[v]["y"] - graph.nodes[u]["y"]
+
+    #wektor w prawo w układzie canvasu (x w prawo, y w dół)
+    rightX = -dy
+    rightY = dx
+
+    for neighbor in graph.neighbors(v):
+        if neighbor == u:
+            continue
+
+        #wektor od skrzyżowania v do sąsiada po prawej stronie
+        nx_vec = graph.nodes[neighbor]["x"] - graph.nodes[v]["x"]
+        ny_vec = graph.nodes[neighbor]["y"] - graph.nodes[v]["y"]
+
+
+        #sąsiad znajduje się po prawej stronie względem kierunku jazdy u -> v
+        if rightX * nx_vec + rightY * ny_vec > 0.1:
+            approaching_ids = activeEdges.get((neighbor, v), [])
+            for other in fleet:
+                if other.agvID != agv.agvID and other.agvID in approaching_ids:
+                    otherDistToV = math.hypot(vx - other.x, vy - other.y)
+                    #agv ustępuje tylko wtedy, gdy pojazd z prawej jest już blisko skrzyżowania v
+                    if otherDistToV <= JUNCTION_APPROACH_DIST:
+                        return True
+
+    return False
+
 SAFE_GAP = 5.0  #minimalny odstęp w jednostkach grafu przed slotem/centrum lub za innym AGV
 JUNCTION_GAP = 3.5  #odległość od środka skrzyżowania, na której wózek zatrzymuje się przed wjazdem
 
@@ -350,6 +386,20 @@ async def moveAGV(agv, targetNode, velocity, graph, websocket, lockedNodes, acti
         agv.currentNode = v
         agv.nextNode = None
         print(f"AGV: {agv.agvID} has reached node: {v}")
+
+async def vacateNode(agv, graph, websocket, lockedNodes, activeEdges ={}):
+    if getattr(agv, "isVacating", False):
+        return
+    agv.isVacating = True
+    try: 
+        for neighbor in graph.neighbors(agv.currentNode):
+            if len(lockedNodes.get(neighbor,[]))<getNodeCapacity(graph, neighbor) and (agv.agvID not in lockedNodes.get(neighbor, [])):
+                print(f"AGV: {agv.agvID} vacating node {agv.currentNode} -> moving to {neighbor}")
+                await moveAGV(agv,neighbor, 0.25, graph, websocket, lockedNodes, activeEdges)
+                return
+        print(f"AGV: {agv.agvID} cannot vacate {agv.currentNode} - no free neighbor")
+    finally:
+        agv.isVacating = False
 
 def getNodeCapacity(graph, nodeID):
     role = graph.nodes[nodeID].get("role", "junction")
