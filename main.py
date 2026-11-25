@@ -410,12 +410,95 @@ def getNodeCapacity(graph, nodeID):
     else:
         return 2 # parkings juntcions
 
+def getNearestFreeParking(agv, graph, lockedNodes, reservedParkings):
+    free_parkings = []
+    for node, data in graph.nodes(data=True):
+        if data.get("role") == "parking":
+            # Liczymy ile wózków już stoi na tym parkingu + ile ma go zarezerwowanego
+            standing = len(lockedNodes.get(node, []))
+            reserved = sum(1 for a_id, p_node in reservedParkings.items() if p_node == node and a_id != agv.agvID)
+            if standing + reserved < getNodeCapacity(graph, node):
+                free_parkings.append(node)
+
+    if not free_parkings:
+        return None
+
+    chosen = min(
+        free_parkings,
+        key=lambda node: nx.shortest_path_length(graph, agv.currentNode, node, weight="weight")
+    )
+    reservedParkings[agv.agvID] = chosen
+    return chosen
+
+async def chargeAGV(agv, targetNode, graph, websocket, lockedNodes, activeEdges):
+    agv.status = "charging"
+    agv.isChargingAtStation = False
+    await moveAGV(agv, targetNode, 0.25, graph, websocket, lockedNodes, activeEdges, fleet=None)
+    if (targetNode == "Stacja_Ładowania" and agv.currentNode == "Stacja_Ładowania"):
+        agv.isChargingAtStation = True
+        while (agv.battery <100):
+            await websocket.send_json({
+                "AGV": agv.agvID, 
+                "CurrentNode": agv.currentNode, 
+                "NextNode": None,
+                "Coordinates": (agv.x, agv.y),
+                "Status": agv.status,
+                "Battery": agv.battery
+            })
+            await asyncio.sleep(0.05)
+            agv.battery = min(100, round(agv.battery +5, 1))
+        agv.isChargingAtStation = False
+        agv.status = "idle"
+    await websocket.send_json({
+        "AGV": agv.agvID, 
+        "CurrentNode": agv.currentNode, 
+        "NextNode": None,
+        "Coordinates": (agv.x, agv.y),
+        "Status": agv.status,
+        "Battery": agv.battery
+    })
+
+
+
 async def safeSendJson(websocket: WebSocket, payload: dict)->bool:
     try:
         await websocket.send_json(payload)
         return True
     except (WebSocketDisconnect, RuntimeError):
         return False
+
+async def batteryLoop(agv, websocket, graph, lockedNodes, activeEdges):
+    while True:
+        await asyncio.sleep(1.0)
+        if agv.status == "idle" and agv.battery <=30:
+            agv.status = "charging"
+            sent = await safeSendJson(websocket, {
+                "AGV": agv.agvID,
+                "CurrentNode": agv.currentNode,
+                "NextNode": None,
+                "Coordinates": (agv.x, agv.y),
+                "Status": agv.status,
+                "Battery": agv.battery
+            })
+            if not sent:
+                return
+            asyncio.create_task(chargeAGV(agv, "Stacja_Ładowania", G, websocket, lockedNodes, activeEdges))
+
+        await asyncio.sleep(1.0)
+
+        if not getattr(agv, "isChargingAtStation", False):
+            lower = 1
+            agv.battery = max(0.0, round(agv.battery - lower, 1))
+            sent = await safeSendJson(websocket, {
+                            "AGV": agv.agvID,
+                            "CurrentNode": agv.currentNode,
+                            "NextNode": agv.nextNode,
+                            "Coordinates": (agv.x, agv.y),
+                            "Status": agv.status,
+                            "Battery": agv.battery
+            })
+            if not sent:
+                return
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
