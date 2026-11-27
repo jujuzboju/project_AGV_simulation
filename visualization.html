@@ -16,6 +16,18 @@
     <canvas id="agvCanvas" width="1100" height="750" style="border:1px solid #000000;"></canvas>
     <div style = "margin-top: 15px;"></div>
 
+    <!--panel zlecen zadan transportoych-->
+    <select id="agvSelect">
+        <option value="AUTO">Automatyczny</option>
+        <option value="AGV_1">AGV_1</option>
+        <option value="AGV_2">AGV_2</option>
+        <option value="AGV_3">AGV_3</option>
+        <option value="AGV_4">AGV_4</option>
+    </select>
+    <!--listy wezlow z api graph-->
+    <select id ="startNode"></select>
+    <select id = "targetNode"></select>
+
     
     <script>
 
@@ -34,6 +46,26 @@
         const nodeById = {};
         //uchwyt na aktywne polaczenia websocket tworzone w initGraphandSocket
         let ws = null;
+
+        //lista wyboru wezlow na podstawie wezlow z grafu G
+        function populateNodeSelects(nodes){
+            const startSelect = document.getElementById("startNode");
+            const targetSelect = document.getElementById("targetNode");
+            startSelect.innerHTML = "";
+            targetSelect.innerHTML = "";
+
+            nodes.forEach(node => {
+                const opt1 = document.createElement("option");
+                opt1.value = node.id;
+                opt1.textContent = node.id;
+                startSelect.appendChild(opt1);
+
+                const opt2 = document.createElement("option");
+                opt2.value = node.id;
+                opt2.textContent = node.id;
+                targetSelect.appendChild(opt2);
+            });
+        }
         //rysowani egroty strzalki zeby wskazac kierunek drogi
         function drawArrowHead(fromX, fromY, toX, toY){
             const angle = Math.atan2(toY-fromY, toX - fromX);
@@ -183,6 +215,139 @@
                 ctx.fillText(node.id, px, py - radius - 6);
             });
         }
+
+        function drawAGVs() {
+            const laneOffset = 10; // offset jak przesunięcie linii drogi, żeby wózki nie nachodziły na siebie
+
+            Object.values(agvs).forEach(agv => {
+                let drawX = agv.x * SCALE + OFFSET_X;
+                let drawY = agv.y * SCALE + OFFSET_Y;
+                let angle = null;
+
+                // Przesunięcie wózka na właściwy pas ruchu podczas przejazdu między węzłami
+                if (agv.nextNode && nodeById[agv.currentNode] && nodeById[agv.nextNode]) {
+                    const from = nodeById[agv.currentNode];
+                    const to = nodeById[agv.nextNode];
+                    const dx = (to.x - from.x) * SCALE;
+                    const dy = (to.y - from.y) * SCALE;
+                    const len = Math.hypot(dx, dy);
+
+                    if (len > 0) {
+                        const ux = dx / len;
+                        const uy = dy / len;
+                        drawX += -uy * laneOffset;
+                        drawY += ux * laneOffset;
+                        angle = Math.atan2(dy, dx);
+                    }
+                }
+
+                // Wewnątrz drawAGVs(), zaraz po obliczeniu drawX i drawY:
+                const currentNodeObj = nodeById[agv.currentNode];  
+                // Gdy wózek stoi (brak nextNode) w węźle 'parking', ustaw go na lewym lub prawym miejscu w prostokącie
+                if (!agv.nextNode && currentNodeObj && currentNodeObj.role === "parking") {
+                    const parkedHere = Object.values(agvs)
+                        .filter(a => !a.nextNode && a.currentNode === agv.currentNode)
+                        .sort((a, b) => a.id.localeCompare(b.id));
+
+                    const slotIndex = parkedHere.findIndex(a => a.id === agv.id);
+                    // Pierwszy wózek staje po lewej (-13 px), drugi po prawej (+13 px)
+                    drawX += (slotIndex === 0 ? -13 : 13);
+                } 
+
+                //kolor zależny od statusu (zielony - ladowanie, niebieski - idle, pomaranczowy = busy)
+                if (agv.status === "idle") color = "#1565c0"; // idle - zielony
+                if (agv.status === "busy") color = "#ef6c00";     // busy - niebieski
+                if (agv.status === "charging") color = "#2e7d32"; // charging - pomarańczowy
+
+                // Korpus wózka
+                ctx.beginPath();
+                ctx.arc(drawX, drawY, 9, 0, Math.PI * 2);
+                ctx.fillStyle = color;
+                ctx.fill();
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#ffffff";
+                ctx.stroke();
+
+                // Mały dziób wskazujący kierunek jazdy
+                if (angle !== null) {
+                    const tipX = drawX + Math.cos(angle) * 12;
+                    const tipY = drawY + Math.sin(angle) * 12;
+                    ctx.beginPath();
+                    ctx.moveTo(tipX, tipY);
+                    ctx.lineTo(
+                        drawX + Math.cos(angle + 2.4) * 7,
+                        drawY + Math.sin(angle + 2.4) * 7
+                    );
+                    ctx.lineTo(
+                        drawX + Math.cos(angle - 2.4) * 7,
+                        drawY + Math.sin(angle - 2.4) * 7
+                    );
+                    ctx.closePath();
+                    ctx.fillStyle = "#111111";
+                    ctx.fill();
+                }
+
+                // Etykieta AGV + bateria
+                ctx.fillStyle = "#111111";
+                ctx.font = "bold 11px sans-serif";
+                ctx.textAlign = "center";
+                const batText = agv.battery !== undefined ? ` (${agv.battery}%)` : "";
+                ctx.fillText(`${agv.id}${batText}`, drawX, drawY - 14);
+            });       
+        }
+
+        function renderAll(){
+            drawMap()
+            drawAGVs()
+        }
+
+        async function initGraphAndSocket() {
+            //pobieranie struktury grafu z backendu
+            const res = await fetch("/api/graph");
+            const data = await res.json();
+
+            graphNodes = data.nodes || [];
+            graphEdges = data.edges || [];
+            graphNodes.forEach(n => { nodeById[n.id] = n; });
+
+            populateNodeSelects(graphNodes);
+            renderAll();
+            //polaczenie z websocket i podpiecie odbioru danych
+            ws = new WebSocket('ws://127.0.0.1:8000/ws');
+            ws.onmessage = function(event) {
+                const data = JSON.parse(event.data);
+                if (data.Coordinates && data.AGV) {
+                    const existing = agvs[data.AGV];
+                    agvs[data.AGV] = {
+                        id: data.AGV,
+                        currentNode: data.CurrentNode,
+                        nextNode: data.NextNode ?? null,
+                        x: existing ? existing.x : data.Coordinates[0],
+                        y: existing ? existing.y : data.Coordinates[1],
+                        targetX: data.Coordinates[0],
+                        targetY: data.Coordinates[1],
+                        status: data.Status || "idle",
+                        battery: data.Battery ?? 100
+                    };
+                }
+            }
+            // Pętla animacji działająca z odświeżaniem monitora (60 FPS)
+            function animationLoop() {
+                Object.values(agvs).forEach(agv => {
+                    if (agv.targetX !== undefined && agv.targetY !== undefined) {
+                        // Wygładzanie (lerp) - wózek płynnie dogania współrzędne z Pythona
+                        agv.x += (agv.targetX - agv.x) * 0.35;
+                        agv.y += (agv.targetY - agv.y) * 0.35;
+                    }
+                });
+                renderAll();
+                requestAnimationFrame(animationLoop);
+            }
+
+            // Uruchomienie pętli po załadowaniu grafu (zamiast pojedynczego renderAll())
+            requestAnimationFrame(animationLoop);
+        };           
+        initGraphAndSocket();
     </script>
 </body>
 </html>
