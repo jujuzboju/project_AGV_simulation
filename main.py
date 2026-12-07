@@ -430,6 +430,68 @@ def getNearestFreeParking(agv, graph, lockedNodes, reservedParkings):
     reservedParkings[agv.agvID] = chosen
     return chosen
 
+async def processTask(agv, task, graph, websocket, lockedNodes, fleet, activeEdges, reservedParkings):
+    reservedParkings.pop(agv.agvID, None)
+    agv.status = "busy"
+    agv.activeTask = task
+    agv.currentTarget = task.startNode if agv.currentNode != task.startNode else task.targetNode
+    print(f"Task: {task.taskID} for AGV: {agv.agvID}")
+
+    if agv.currentNode != task.startNode:
+        print(f"AGV: {agv.agvID} is moving to start task's node: {task.startNode}")
+        await moveAGV(agv, task.startNode, 0.25, graph, websocket, lockedNodes, activeEdges, fleet)
+
+    agv.currentTarget = task.targetNode
+    print(f"AGV: {agv.agvID} transporitng task: {task.taskID} to target: {task.targetNode}")
+    await moveAGV(agv, task.targetNode, 0.25, graph, websocket, lockedNodes, activeEdges, fleet)
+
+    #rozladunek
+    await asyncio.sleep(1.0)
+
+    agv.status = "idle"
+    #po rozładunku w centrum logistycznym agv zjeżdza na najbliższy wolny parking blisko slotów
+    if graph.nodes[agv.currentNode].get("role") == "logistics_center":
+        parking_node = getNearestFreeParking(agv, graph, lockedNodes, reservedParkings)
+        if parking_node:
+            print(f"AGV: {agv.agvID} returning from {agv.currentNode} to parking: {parking_node}")
+            # Używamy asyncio.create_task, żeby w trakcie powrotu na parking wózek mógł od razu przejąć nowe zadanie!
+            await moveAGV(agv, parking_node, 0.25, graph, websocket, lockedNodes, activeEdges, fleet, reservedParkings)
+            reservedParkings.pop(agv.agvID, None)
+    
+    await websocket.send_json({
+                        "AGV": agv.agvID, 
+                        "CurrentNode": agv.currentNode, 
+                        "NextNode": None,
+                        "Coordinates": (agv.x, agv.y),
+                        "Status": agv.status,
+                        "Battery": agv.battery
+                    })
+    print(f" Task: {task.taskID} completed by AGV: {agv.agvID}")
+
+    #czy inny wozek chce dotrzec do wezla
+    # needsNode = any(
+    #     other.agvID != agv.agvID
+    #     and other.status == "busy"
+    #     and (
+    #         getattr(other, "currentTarget", None) == agv.currentNode
+    #         or getattr(getattr(other, "activeTask", None), "targetNode", None) == agv.currentNode)
+    #     for other in fleet
+    # )
+    # print("DEBUG vacate:", agv.agvID, "node:", agv.currentNode, "role:", graph.nodes[agv.currentNode].get("role"), "needsNode:", needsNode, "locked:", lockedNodes)
+    # if needsNode and graph.nodes[agv.currentNode].get("role") == "station":
+    #     await vacateNode(agv, graph, websocket, lockedNodes, activeEdges ={})
+    # agv.currentTarget = None
+
+def getNearestIdleAGV(fleet, startNode, graph):
+    idleAGVs = [agv for agv in fleet if agv.status == "idle" and agv.battery >=30]
+    if not idleAGVs:
+        return None
+
+    return min(
+        idleAGVs,
+        key = lambda agv: nx.shortest_path_length(graph, agv.currentNode, startNode, weight='weight')
+    )
+
 async def chargeAGV(agv, targetNode, graph, websocket, lockedNodes, activeEdges):
     agv.status = "charging"
     agv.isChargingAtStation = False
@@ -499,6 +561,88 @@ async def batteryLoop(agv, websocket, graph, lockedNodes, activeEdges):
             })
             if not sent:
                 return
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    await websocket.send_json({"Status": "Start AGV simulation"})
+
+    fleet = [
+            AGV("AGV_1", "Parking_1", G),
+            AGV("AGV_2", "Parking_2", G),
+            AGV("AGV_3", "Parking_3", G),
+            AGV("AGV_4", "J_1", G)
+        ]
+    
+    lockedNodes = {}
+    for agv in fleet:
+        if agv.currentNode in lockedNodes:
+            raise ValueError(f"Node {agv.currentNode} is already occupied by another AGV.")
+        lockedNodes[agv.currentNode] = [agv.agvID]
+    activeEdges = {}
+    reservedParkings = {}
+    bgTasks = []
+    for agv in fleet:
+        bgTasks.append(asyncio.create_task(batteryLoop(agv, websocket, G, lockedNodes, activeEdges)))
+    print(lockedNodes)
+
+    for agv in fleet:
+        await websocket.send_json({
+            "AGV": agv.agvID,
+            "CurrentNode": agv.currentNode,
+            "NextNode": None,
+            "Coordinates": (agv.x, agv.y),
+            "Status": agv.status,
+            "Battery": agv.battery
+        })
+
+    taskQueue = [
+        Task("Task_1", "Slot_1", "Centrum_1"),
+        Task("Task_2", "Slot_2", "Centrum_1"),
+        Task("Task_3", "Slot_3", "Centrum_2"),
+        Task("Task_4", "Slot_1", "Centrum_3"),
+    ]
+
+    try:
+        taskID_counter = len(taskQueue) + 1
+        while True:
+            for task in list(taskQueue):
+                agv = None
+                if task.assignedAGV == "AUTO":
+                    agv = getNearestIdleAGV(fleet, task.startNode, G)
+                else:
+                    for a in fleet:
+                        if a.agvID == task.assignedAGV and a.status == "idle" and a.battery >= 30:
+                            agv = a
+                            break
+                if agv is not None:
+                    taskQueue.remove(task)
+                    agv.status = "busy"
+                    bgTasks.append(asyncio.create_task(processTask(agv, task, G, websocket, lockedNodes, fleet, activeEdges, reservedParkings)))
+
+            try:
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=0.05)
+                if data.get("action") == "add_task":
+                    print(f"Odebrano zadanie: ",data)
+                    new_task = Task(
+                        f"Task_{taskID_counter}", 
+                        data["startNode"], 
+                        data["targetNode"], 
+                        data.get("agv", "AUTO")
+                    )
+                    taskQueue.append(new_task)
+                    taskID_counter += 1
+                    await websocket.send_json({"Status": f"New task {new_task.taskID} added to the queue"})
+            except asyncio.TimeoutError:
+                pass
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        print("WebSocket connection closed")
+    finally:
+        for t in bgTasks:
+            if not t.done():
+                t.cancel()
+        if bgTasks:
+            await asyncio.gather(*bgTasks, return_exceptions=True)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
